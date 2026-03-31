@@ -1,0 +1,334 @@
+#!/bin/bash
+set -euo pipefail
+
+UNIT_PREFIX="omarchy-remind"
+UNIT_DIR="$HOME/.config/systemd/user"
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-remind <command> [args]
+
+Commands:
+  in <duration> "<message>" ["<body>"]       One-time reminder
+  every <interval> "<message>" ["<body>"]    Recurring reminder (interval)
+  every day at <HH:MM> "<message>" ["<body>"] Recurring reminder (daily)
+  list                                       List active reminders
+  cancel <id>                                Cancel a reminder
+  cancel --all                               Cancel all reminders
+
+Duration formats: 30m, 2h, 1h30m
+Time format: day at 14:00
+
+Examples:
+  omarchy-remind in 2h "Pick up laundry"
+  omarchy-remind every 1h "Drink water"
+  omarchy-remind every day at 14:00 "Standup" "Zoom link: ..."
+  omarchy-remind list
+  omarchy-remind cancel 2
+EOF
+}
+
+# --- Parsing ---
+
+parse_duration() {
+  local input="$1"
+  if [[ "$input" =~ ^([0-9]+h)?([0-9]+m)?([0-9]+s)?$ ]] && [[ -n "$input" ]] && [[ "$input" != "0" ]]; then
+    local h="${BASH_REMATCH[1]}" m="${BASH_REMATCH[2]}" s="${BASH_REMATCH[3]}"
+    if [[ -n "$h" || -n "$m" || -n "$s" ]]; then
+      echo "$input"
+      return 0
+    fi
+  fi
+  echo "Error: Invalid duration \"$input\"." >&2
+  echo "Example: omarchy-remind in 2h \"message\"" >&2
+  echo "         omarchy-remind every 1h \"message\"" >&2
+  return 1
+}
+
+parse_time() {
+  local input="$1"
+  if [[ "$input" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+    echo "*-*-* ${input}:00"
+    return 0
+  fi
+  echo "Error: Invalid time \"$input\"." >&2
+  echo "Example: omarchy-remind every day at 14:00 \"message\"" >&2
+  return 1
+}
+
+# --- ID Management ---
+
+list_timer_ids() {
+  {
+    systemctl --user list-timers --all --no-legend 2>/dev/null | grep -oP "${UNIT_PREFIX}-\K[0-9]+"
+    ls "${UNIT_DIR}"/${UNIT_PREFIX}-*.timer 2>/dev/null | grep -oP "${UNIT_PREFIX}-\K[0-9]+"
+  } | sort -un || true
+}
+
+next_free_id() {
+  local ids
+  ids=$(list_timer_ids)
+  if [[ -z "$ids" ]]; then
+    printf "%03d" 1
+    return
+  fi
+  local i=1
+  while echo "$ids" | grep -qw "$(printf '%03d' "$i")"; do
+    ((i++))
+  done
+  printf "%03d" "$i"
+}
+
+# --- Commands ---
+
+cmd_in() {
+  if [[ $# -lt 2 ]]; then
+    echo "Error: Missing duration or message." >&2
+    echo "Example: omarchy-remind in 2h \"Pick up laundry\"" >&2
+    return 1
+  fi
+
+  local duration="$1"
+  local message="$2"
+  local body="${3:-}"
+
+  parse_duration "$duration" > /dev/null || return 1
+
+  local id
+  id=$(next_free_id)
+  local unit="${UNIT_PREFIX}-${id}"
+
+  local notify_cmd="notify-send -t 0 \"${message}\""
+  if [[ -n "$body" ]]; then
+    notify_cmd="notify-send -t 0 \"${message}\" \"${body}\""
+  fi
+
+  systemd-run --user \
+    --on-active="$duration" \
+    --unit="$unit" \
+    --description="$message" \
+    -- bash -c "$notify_cmd" 2>/dev/null
+
+  echo "Reminder ${id} set: \"${message}\" in ${duration}"
+}
+
+cmd_every() {
+  if [[ $# -lt 2 ]]; then
+    echo "Error: Missing interval or message." >&2
+    echo "Example: omarchy-remind every 1h \"Drink water\"" >&2
+    echo "         omarchy-remind every day at 14:00 \"Standup\"" >&2
+    return 1
+  fi
+
+  local timer_spec=""
+  local message=""
+  local body=""
+
+  if [[ "$1" == "day" ]]; then
+    if [[ $# -lt 4 || "$2" != "at" ]]; then
+      echo "Error: Invalid syntax." >&2
+      echo "Example: omarchy-remind every day at 14:00 \"Standup\"" >&2
+      return 1
+    fi
+    local calendar
+    calendar=$(parse_time "$3") || return 1
+    timer_spec="OnCalendar=${calendar}"
+    message="$4"
+    body="${5:-}"
+  else
+    local duration
+    duration=$(parse_duration "$1") || return 1
+    timer_spec="OnBootSec=0\nOnUnitActiveSec=${duration}"
+    message="$2"
+    body="${3:-}"
+  fi
+
+  local id
+  id=$(next_free_id)
+  local unit="${UNIT_PREFIX}-${id}"
+
+  mkdir -p "$UNIT_DIR"
+
+  local notify_cmd="notify-send -t 0 '${message}'"
+  if [[ -n "$body" ]]; then
+    notify_cmd="notify-send -t 0 '${message}' '${body}'"
+  fi
+
+  cat > "${UNIT_DIR}/${unit}.service" <<EOF
+[Unit]
+Description=${message}
+
+[Service]
+Type=oneshot
+ExecStart=bash -c "${notify_cmd}"
+EOF
+
+  printf "[Unit]\nDescription=${message} timer\n\n[Timer]\n${timer_spec}\n\n[Install]\nWantedBy=timers.target\n" \
+    > "${UNIT_DIR}/${unit}.timer"
+
+  systemctl --user daemon-reload
+  systemctl --user enable --now "${unit}.timer" 2>/dev/null
+
+  if [[ "$timer_spec" == OnCalendar=* ]]; then
+    local time_display="${timer_spec#OnCalendar=*-*-* }"
+    time_display="${time_display%:00}"
+    echo "Reminder ${id} set: \"${message}\" every day at ${time_display}"
+  else
+    local dur_display
+    dur_display=$(echo -e "$timer_spec" | grep OnUnitActiveSec | sed 's/OnUnitActiveSec=//')
+    echo "Reminder ${id} set: \"${message}\" every ${dur_display}"
+  fi
+}
+
+cmd_list() {
+  local timer_output
+  timer_output=$(systemctl --user list-timers --all --no-legend 2>/dev/null | grep "$UNIT_PREFIX" || true)
+
+  if [[ -z "$timer_output" ]]; then
+    echo "No active reminders."
+    return 0
+  fi
+
+  printf "%-4s %-6s %-17s %s\n" "ID" "Type" "Next" "Message"
+  printf "%-4s %-6s %-17s %s\n" "---" "-----" "----------------" "-------"
+
+  local ids
+  ids=$(list_timer_ids)
+
+  while IFS= read -r padded; do
+    [[ -z "$padded" ]] && continue
+    local unit="${UNIT_PREFIX}-${padded}"
+    local id_num=$((10#$padded))
+    local type="in"
+    local msg=""
+
+    if [[ -f "${UNIT_DIR}/${unit}.service" ]]; then
+      type="every"
+      msg=$(grep "^Description=" "${UNIT_DIR}/${unit}.service" 2>/dev/null | sed 's/^Description=//')
+    else
+      msg=$(systemctl --user show "${unit}.service" --property=Description 2>/dev/null | sed 's/^Description=//')
+    fi
+
+    local next="-"
+    local line
+    line=$(echo "$timer_output" | grep "${unit}.timer" || true)
+    if [[ -n "$line" ]]; then
+      # Format: "Day YYYY-MM-DD HH:MM:SS TZ LEFT ..."
+      # Extract date and time (fields 2 and 3)
+      local dt
+      dt=$(echo "$line" | awk '{print $2, $3}')
+      if [[ "$dt" != "- -" && "$dt" != "-" ]]; then
+        next=$(echo "$dt" | awk '{printf "%s %s", $1, substr($2,1,5)}')
+      fi
+    fi
+
+    printf "%-4s %-6s %-17s %s\n" "$id_num" "$type" "$next" "$msg"
+  done <<< "$ids"
+}
+
+cmd_cancel() {
+  if [[ $# -lt 1 ]]; then
+    echo "Error: Missing reminder ID." >&2
+    echo "Example: omarchy-remind cancel 2" >&2
+    return 1
+  fi
+
+  if [[ "$1" == "--all" ]]; then
+    cancel_all
+    return
+  fi
+
+  local id_num="$1"
+  local padded
+  padded=$(printf "%03d" "$id_num" 2>/dev/null)
+  if [[ $? -ne 0 || -z "$padded" ]]; then
+    echo "Error: Invalid ID \"$id_num\"." >&2
+    return 1
+  fi
+
+  local unit="${UNIT_PREFIX}-${padded}"
+
+  if ! systemctl --user list-timers --all --no-legend 2>/dev/null | grep -q "$unit"; then
+    echo "Error: No reminder with ID ${id_num} found." >&2
+    echo "Active reminders: omarchy-remind list" >&2
+    return 1
+  fi
+
+  local msg="" type="in"
+  if [[ -f "${UNIT_DIR}/${unit}.service" ]]; then
+    type="every"
+    msg=$(grep "^Description=" "${UNIT_DIR}/${unit}.service" 2>/dev/null | sed 's/^Description=//')
+  else
+    msg=$(systemctl --user show "${unit}.service" --property=Description 2>/dev/null | sed 's/^Description=//')
+  fi
+
+  read -rp "Cancel reminder ${id_num}: \"${msg}\" (${type})? [y/N] " confirm < /dev/tty 2>/dev/null || read -rp "Cancel reminder ${id_num}: \"${msg}\" (${type})? [y/N] " confirm
+  if [[ "$confirm" != [yY] ]]; then
+    echo "Aborted."
+    return 0
+  fi
+
+  if [[ "$type" == "every" ]]; then
+    systemctl --user disable --now "${unit}.timer" 2>/dev/null || true
+    rm -f "${UNIT_DIR}/${unit}.timer" "${UNIT_DIR}/${unit}.service"
+    systemctl --user daemon-reload
+  else
+    systemctl --user stop "${unit}.timer" 2>/dev/null || true
+  fi
+
+  echo "Cancelled reminder ${id_num}."
+}
+
+cancel_all() {
+  local timers
+  timers=$(systemctl --user list-timers --all --no-legend 2>/dev/null | grep "$UNIT_PREFIX" || true)
+
+  if [[ -z "$timers" ]]; then
+    echo "No active reminders."
+    return 0
+  fi
+
+  local count
+  count=$(echo "$timers" | wc -l)
+
+  read -rp "Cancel all ${count} reminders? [y/N] " confirm < /dev/tty 2>/dev/null || read -rp "Cancel all ${count} reminders? [y/N] " confirm
+  if [[ "$confirm" != [yY] ]]; then
+    echo "Aborted."
+    return 0
+  fi
+
+  while IFS= read -r line; do
+    local unit_name
+    unit_name=$(echo "$line" | grep -oP "${UNIT_PREFIX}-[0-9]+")
+    [[ -z "$unit_name" ]] && continue
+
+    if [[ -f "${UNIT_DIR}/${unit_name}.service" ]]; then
+      systemctl --user disable --now "${unit_name}.timer" 2>/dev/null || true
+      rm -f "${UNIT_DIR}/${unit_name}.timer" "${UNIT_DIR}/${unit_name}.service"
+    else
+      systemctl --user stop "${unit_name}.timer" 2>/dev/null || true
+    fi
+  done <<< "$timers"
+
+  systemctl --user daemon-reload
+  echo "Cancelled all ${count} reminders."
+}
+
+# --- Main ---
+
+main() {
+  case "${1:-}" in
+    in)      shift; cmd_in "$@" ;;
+    every)   shift; cmd_every "$@" ;;
+    list)    cmd_list ;;
+    cancel)  shift; cmd_cancel "$@" ;;
+    --help|-h|"")  usage ;;
+    *)
+      echo "Error: Unknown command \"$1\"." >&2
+      echo "Run 'omarchy-remind --help' for usage." >&2
+      return 1
+      ;;
+  esac
+}
+
+main "$@"
